@@ -37,7 +37,7 @@ class DetectionConfig:
     yolo_classes: List[int] = field(default_factory=lambda: [0])  # class 0 = person
 
     # Frame processing
-    frame_skip: int = 5  # Process every Nth frame
+    frame_skip: int = 3  # Process every Nth frame
     track_max_age: int = 30  # DeepSort max tracking age
 
     # Face detection confidence

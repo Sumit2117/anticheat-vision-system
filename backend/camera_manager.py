@@ -367,6 +367,13 @@ class CameraManager:
 
         stream = self.cameras[camera_id]
 
+        # First connect to the camera source
+        if not stream.connect():
+            print(f"[ERROR] Failed to connect to camera {camera_id}")
+            return False
+
+        print(f"[INFO] Camera {camera_id} connected successfully")
+
         # Wrap detection callback to cache results
         def wrapped_on_detection(result: StreamResult):
             with self._results_lock:

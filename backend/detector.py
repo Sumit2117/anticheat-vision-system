@@ -80,6 +80,7 @@ class TrackState:
     look_start: Optional[float] = None
     is_looking_away: bool = False
     centroid: Tuple[int, int] = (0, 0)
+    bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)
     last_seen: float = 0.0
     face_absence_start: Optional[float] = None
     lip_movement_start: Optional[float] = None
@@ -88,6 +89,9 @@ class TrackState:
     previous_lip_distance: Optional[float] = None
     gaze_deviation_start: Optional[float] = None
     is_gaze_deviant: bool = False
+    # Snapshot cooldown tracking (to prevent excessive saves)
+    last_snapshot_time: Dict[str, float] = field(default_factory=dict)
+    snapshot_cooldown: float = 5.0  # Minimum seconds between snapshots per behavior
 
 
 @dataclass
@@ -97,6 +101,7 @@ class PairState:
     track_ids: Tuple[int, int]
     start: Optional[float] = None
     is_close: bool = False
+    last_snapshot_time: float = 0.0  # Cooldown tracking for snapshots
 
 
 class CheatingDetector:
@@ -157,6 +162,10 @@ class CheatingDetector:
         # Frame counter for frame skipping
         self.frame_count = 0
 
+        # Face processing cooldown (FaceMesh is expensive - run every N frames per track)
+        self.face_process_interval = 1  # Process face every frame (no extra skip since frame_skip handles this)
+        self.face_process_counters: Dict[int, int] = {}
+
         # Output directory for snapshots
         self.output_dir = config.camera.output_dir
         os.makedirs(self.output_dir, exist_ok=True)
@@ -167,6 +176,9 @@ class CheatingDetector:
         if not os.path.exists(model_path):
             print(f"[WARN] YOLO model not found at {model_path}, will auto-download")
         self.yolo = YOLO(model_path)
+        # Optimize for real-time: use GPU if available, enable FP16 inference
+        self.yolo.to('cuda' if cv2.cuda.getCudaEnabledDeviceCount() > 0 else 'cpu')
+        print(f"[INFO] YOLO initialized on {'CUDA' if cv2.cuda.getCudaEnabledDeviceCount() > 0 else 'CPU'}")
 
     def _init_face_mesh(self):
         """Initialize MediaPipe FaceMesh for facial landmark detection."""
@@ -205,7 +217,7 @@ class CheatingDetector:
     def _download_face_landmarker(self, path: str):
         """Download the FaceLandmarker model if not present."""
         import urllib.request
-        url = 'https://storage.googleapis.com/mediapipe-models/vision_transformer/face_landmarker/float16/latest/face_landmarker.task'
+        url = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
         try:
             urllib.request.urlretrieve(url, path)
             print(f"[INFO] Model downloaded to {path}")
@@ -379,16 +391,22 @@ class CheatingDetector:
         Returns:
             List of (x1, y1, x2, y2, confidence, class_id) tuples
         """
+        # Optimize: use half-precision (FP16) on GPU, agressive NMS
         results = self.yolo.predict(
             source=frame,
             imgsz=self.detection.yolo_img_size,
             conf=self.detection.yolo_min_conf,
             classes=self.detection.yolo_classes,
-            verbose=False
+            verbose=False,
+            half=True,  # FP16 inference (faster on GPU)
+            augment=False,  # Disable TTA for speed
+            agnostic_nms=True  # Better NMS for single-class detection
         )
 
         detections = []
         for r in results:
+            if r.boxes is None:
+                continue
             for box in r.boxes:
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
                 conf = float(box.conf[0])
@@ -500,10 +518,32 @@ class CheatingDetector:
             # Get or create track state
             state = self.track_states.get(tid, TrackState(track_id=tid))
             state.centroid = (cx, cy)
+            state.bbox = (x1, y1, x2, y2)
             state.last_seen = current_time
 
-            # Process face
-            yaw, pitch, roll, gaze_dev, face_detected, lip_dist = self.process_face(frame, x1, y1, x2, y2)
+            # Face processing cooldown - skip expensive FaceMesh processing on some frames
+            face_counter = self.face_process_counters.get(tid, 0)
+            should_process_face = (face_counter % self.face_process_interval == 0)
+            self.face_process_counters[tid] = (face_counter + 1) % self.face_process_interval
+
+            # Process face (or use cached values if skipped)
+            if should_process_face:
+                yaw, pitch, roll, gaze_dev, face_detected, lip_dist = self.process_face(frame, x1, y1, x2, y2)
+                # Cache the results for frames where we skip processing
+                state._cached_yaw = yaw
+                state._cached_pitch = pitch
+                state._cached_roll = roll
+                state._cached_gaze_dev = gaze_dev
+                state._cached_face_detected = face_detected
+                state._cached_lip_dist = lip_dist
+            else:
+                # Use cached values from last face processing
+                yaw = getattr(state, '_cached_yaw', None)
+                pitch = getattr(state, '_cached_pitch', None)
+                roll = getattr(state, '_cached_roll', None)
+                gaze_dev = getattr(state, '_cached_gaze_dev', None)
+                face_detected = getattr(state, '_cached_face_detected', False)
+                lip_dist = getattr(state, '_cached_lip_dist', None)
 
             behaviors = []
             confidence = 0.0
@@ -569,7 +609,17 @@ class CheatingDetector:
 
             # Create result if behaviors detected
             if behaviors:
-                snapshot_path = self.save_snapshot(frame.copy(), f"{camera_id}_id{tid}")
+                # Check snapshot cooldown to prevent excessive saves
+                should_save_snapshot = False
+                for behavior in behaviors:
+                    last_time = state.last_snapshot_time.get(behavior, 0)
+                    if current_time - last_time >= state.snapshot_cooldown:
+                        should_save_snapshot = True
+                        state.last_snapshot_time[behavior] = current_time
+
+                snapshot_path = None
+                if should_save_snapshot:
+                    snapshot_path = self.save_snapshot(frame.copy(), f"{camera_id}_id{tid}")
 
                 result = DetectionResult(
                     cheating_detected=True,
@@ -608,7 +658,13 @@ class CheatingDetector:
                         if current_time - pair_state.start >= self.detection.proximity_duration_sec:
                             pair_state.is_close = True
 
-                            snapshot_path = self.save_snapshot(frame.copy(), f"{camera_id}_prox_{id1}_{id2}")
+                            # Check snapshot cooldown for proximity
+                            pair_key_str = f"prox_{pair_key[0]}_{pair_key[1]}"
+                            last_snapshot = getattr(pair_state, 'last_snapshot_time', 0)
+                            snapshot_path = None
+                            if current_time - last_snapshot >= 5.0:  # 5 second cooldown
+                                snapshot_path = self.save_snapshot(frame.copy(), f"{camera_id}_prox_{id1}_{id2}")
+                                pair_state.last_snapshot_time = current_time
 
                             result = DetectionResult(
                                 cheating_detected=True,
@@ -662,8 +718,8 @@ class CheatingDetector:
         annotated = frame.copy()
 
         # Draw track bounding boxes
-        for tid, (x1, y1, x2, y2) in self.track_states.items():
-            state = self.track_states.get(tid)
+        for tid, state in self.track_states.items():
+            x1, y1, x2, y2 = state.bbox
 
             # Default green box
             color = (0, 255, 0)

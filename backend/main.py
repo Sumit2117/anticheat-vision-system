@@ -8,6 +8,7 @@ cheating detection alerts to the frontend dashboard.
 import os
 import asyncio
 import json
+import cv2
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from pathlib import Path
@@ -536,17 +537,18 @@ async def broadcast_detection(camera_id: str, result: StreamResult):
         camera_id: ID of camera
         result: Detection result to broadcast
     """
-    # Store incident
+    # Store incident ONLY if a snapshot was taken (debounces continuous DB spam)
     for detection in result.results:
-        incident = {
-            "id": detection.snapshot_path.split("_")[-1].split(".")[0] if detection.snapshot_path else None,
-            "camera_id": camera_id,
-            "behaviors": detection.behaviors,
-            "confidence": detection.confidence,
-            "snapshot_url": f"/snapshots/{os.path.basename(detection.snapshot_path)}" if detection.snapshot_path else None,
-            "detected_at": detection.timestamp
-        }
-        incidents.append(incident)
+        if detection.snapshot_path:
+            incident = {
+                "id": detection.snapshot_path.split("_")[-1].split(".")[0],
+                "camera_id": camera_id,
+                "behaviors": detection.behaviors,
+                "confidence": detection.confidence,
+                "snapshot_url": f"/snapshots/{os.path.basename(detection.snapshot_path)}",
+                "detected_at": detection.timestamp
+            }
+            incidents.append(incident)
 
     # Broadcast to WebSocket clients
     if camera_id in websocket_clients:
