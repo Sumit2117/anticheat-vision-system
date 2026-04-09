@@ -86,6 +86,8 @@ class SettingsUpdateRequest(BaseModel):
     proximity_duration: Optional[float] = None
     frame_skip: Optional[int] = None
     confidence_threshold: Optional[float] = None
+    track_max_age: Optional[int] = None
+    incident_cooldown: Optional[float] = None
 
 
 # -------------------- Startup & Shutdown --------------------
@@ -411,7 +413,9 @@ async def get_settings():
         "proximity_duration": config.detection.proximity_duration_sec,
         "frame_skip": config.detection.frame_skip,
         "confidence_threshold": config.detection.yolo_min_conf,
-        "gaze_threshold": config.detection.gaze_deviation_threshold
+        "gaze_threshold": config.detection.gaze_deviation_threshold,
+        "track_max_age": config.detection.track_max_age,
+        "incident_cooldown": config.detection.incident_cooldown_sec
     }
 
 
@@ -443,6 +447,12 @@ async def update_settings(request: SettingsUpdateRequest):
 
     if request.confidence_threshold is not None:
         config.detection.yolo_min_conf = request.confidence_threshold
+
+    if request.track_max_age is not None:
+        config.detection.track_max_age = request.track_max_age
+
+    if request.incident_cooldown is not None:
+        config.detection.incident_cooldown_sec = request.incident_cooldown
 
     return await get_settings()
 

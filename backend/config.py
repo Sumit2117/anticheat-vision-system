@@ -38,7 +38,10 @@ class DetectionConfig:
 
     # Frame processing
     frame_skip: int = 3  # Process every Nth frame
-    track_max_age: int = 30  # DeepSort max tracking age
+    track_max_age: int = 50  # DeepSort max tracking age (increased for better persistence)
+
+    # Incident cooldown
+    incident_cooldown_sec: float = 3.0  # Minimum seconds between ANY incidents for same track
 
     # Face detection confidence
     face_detection_confidence: float = 0.3
@@ -112,6 +115,12 @@ def load_config() -> Config:
     )
     config.detection.frame_skip = int(
         os.getenv("FRAME_SKIP", config.detection.frame_skip)
+    )
+    config.detection.track_max_age = int(
+        os.getenv("TRACK_MAX_AGE", config.detection.track_max_age)
+    )
+    config.detection.incident_cooldown_sec = float(
+        os.getenv("INCIDENT_COOLDOWN", config.detection.incident_cooldown_sec)
     )
     config.detection.yolo_min_conf = float(
         os.getenv("CONFIDENCE_THRESHOLD", config.detection.yolo_min_conf)

@@ -92,6 +92,8 @@ class TrackState:
     # Snapshot cooldown tracking (to prevent excessive saves)
     last_snapshot_time: Dict[str, float] = field(default_factory=dict)
     snapshot_cooldown: float = 5.0  # Minimum seconds between snapshots per behavior
+    # Global incident cooldown (prevents any incident from same track)
+    last_incident_time: float = 0.0
 
 
 @dataclass
@@ -102,6 +104,7 @@ class PairState:
     start: Optional[float] = None
     is_close: bool = False
     last_snapshot_time: float = 0.0  # Cooldown tracking for snapshots
+    last_incident_time: float = 0.0  # Global incident cooldown
 
 
 class CheatingDetector:
@@ -483,8 +486,9 @@ class CheatingDetector:
         self.frame_count += 1
         current_time = time.time()
 
-        # Skip frames if configured
-        if self.frame_count % (self.detection.frame_skip + 1) != 0:
+        # Skip frames if configured (frame_skip=N means process every Nth frame)
+        # frame_skip=0 means process all frames, frame_skip=3 means process frames 3,6,9...
+        if self.detection.frame_skip > 0 and self.frame_count % self.detection.frame_skip != 0:
             return []
 
         h0, w0 = frame.shape[:2]
@@ -609,6 +613,12 @@ class CheatingDetector:
 
             # Create result if behaviors detected
             if behaviors:
+                # Global incident cooldown for this track
+                if current_time - state.last_incident_time < self.detection.incident_cooldown_sec:
+                    # Skip this incident due to cooldown
+                    self.track_states[tid] = state
+                    continue
+
                 # Check snapshot cooldown to prevent excessive saves
                 should_save_snapshot = False
                 for behavior in behaviors:
@@ -616,6 +626,9 @@ class CheatingDetector:
                     if current_time - last_time >= state.snapshot_cooldown:
                         should_save_snapshot = True
                         state.last_snapshot_time[behavior] = current_time
+
+                # Update last incident time for this track
+                state.last_incident_time = current_time
 
                 snapshot_path = None
                 if should_save_snapshot:
@@ -658,23 +671,24 @@ class CheatingDetector:
                         if current_time - pair_state.start >= self.detection.proximity_duration_sec:
                             pair_state.is_close = True
 
-                            # Check snapshot cooldown for proximity
-                            pair_key_str = f"prox_{pair_key[0]}_{pair_key[1]}"
-                            last_snapshot = getattr(pair_state, 'last_snapshot_time', 0)
-                            snapshot_path = None
-                            if current_time - last_snapshot >= 5.0:  # 5 second cooldown
-                                snapshot_path = self.save_snapshot(frame.copy(), f"{camera_id}_prox_{id1}_{id2}")
-                                pair_state.last_snapshot_time = current_time
+                            # Check global incident cooldown for this pair
+                            if current_time - pair_state.last_incident_time >= self.detection.incident_cooldown_sec:
+                                # Check snapshot cooldown for proximity
+                                snapshot_path = None
+                                if current_time - pair_state.last_snapshot_time >= 5.0:  # 5 second cooldown
+                                    snapshot_path = self.save_snapshot(frame.copy(), f"{camera_id}_prox_{id1}_{id2}")
+                                    pair_state.last_snapshot_time = current_time
 
-                            result = DetectionResult(
-                                cheating_detected=True,
-                                behaviors=["proximity_cheating"],
-                                confidence=0.75,
-                                face_detected=True,
-                                timestamp=datetime.now().isoformat(),
-                                snapshot_path=snapshot_path
-                            )
-                            results.append(result)
+                                result = DetectionResult(
+                                    cheating_detected=True,
+                                    behaviors=["proximity_cheating"],
+                                    confidence=0.75,
+                                    face_detected=True,
+                                    timestamp=datetime.now().isoformat(),
+                                    snapshot_path=snapshot_path
+                                )
+                                results.append(result)
+                                pair_state.last_incident_time = current_time
                 else:
                     pair_state.start = None
                     pair_state.is_close = False
