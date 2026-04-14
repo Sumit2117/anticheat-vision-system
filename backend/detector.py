@@ -81,6 +81,8 @@ class TrackState:
     is_looking_away: bool = False
     centroid: Tuple[int, int] = (0, 0)
     bbox: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    smoothed_bbox: Optional[Tuple[int, int, int, int]] = None
+    bbox_ema_alpha: float = 0.5  # 0 = fully smooth, 1 = fully reactive
     last_seen: float = 0.0
     face_absence_start: Optional[float] = None
     lip_movement_start: Optional[float] = None
@@ -400,6 +402,7 @@ class CheatingDetector:
             imgsz=self.detection.yolo_img_size,
             conf=self.detection.yolo_min_conf,
             classes=self.detection.yolo_classes,
+            iou=0.45,  # IoU threshold for NMS to suppress overlapping boxes
             verbose=False,
             half=True,  # FP16 inference (faster on GPU)
             augment=False,  # Disable TTA for speed
@@ -431,11 +434,13 @@ class CheatingDetector:
         """
         h0, w0 = frame.shape[:2]
 
-        # Extract head crop (upper 60% of bbox)
-        top = max(y1, 0)
-        bottom = min(y1 + int((y2 - y1) * 0.6), h0)
+        # Extract head crop using width-based face height estimate (more robust than 60% of bbox)
         left = max(x1, 0)
         right = min(x2, w0)
+        top = max(y1, 0)
+        bbox_width = right - left
+        face_height = int(bbox_width * 1.3)  # Approximate face aspect ratio
+        bottom = min(top + face_height, h0)
 
         head_crop = frame[top:bottom, left:right]
 
@@ -502,27 +507,71 @@ class CheatingDetector:
         # Update tracker
         tracks = self.tracker.update_tracks(ds_detections, frame=frame)
 
-        # Collect active tracks
+        # Collect active tracks - prefer YOLO detection box over DeepSort predicted box
         active_tracks = {}
         for tr in tracks:
             if not tr.is_confirmed():
                 continue
             tid = tr.track_id
-            ltrb = tr.to_ltrb()
-            x1, y1, x2, y2 = map(int, ltrb)
+
+            # Try to get the most recent YOLO detection bbox from DeepSort
+            # deep_sort_realtime exposes track.det_bboxes (list of past detection bboxes, last element is most recent)
+            det_bbox = None
+            if hasattr(tr, 'det_bboxes') and tr.det_bboxes:
+                # Get the most recent detection bbox (last element)
+                last_det = tr.det_bboxes[-1]
+                if last_det:
+                    # det_bbox format: [x1, y1, x2, y2, conf] (normalized or pixel coords)
+                    det_bbox = last_det[:4]
+
+            if det_bbox is not None:
+                # Use YOLO detection bbox (prefer actual detection over Kalman prediction)
+                x1, y1, x2, y2 = map(int, det_bbox)
+            else:
+                # Fall back to DeepSort's predicted state
+                ltrb = tr.to_ltrb()
+                x1, y1, x2, y2 = map(int, ltrb)
+
             active_tracks[tid] = (x1, y1, x2, y2)
 
         results = []
 
         # Process each track
         for tid, (x1, y1, x2, y2) in active_tracks.items():
+            # Apply bbox sanity filter - skip if bbox is too large
+            if (x2 - x1) > self.detection.bbox_max_person_ratio * w0 or \
+               (y2 - y1) > self.detection.bbox_max_person_ratio * h0:
+                # Skip this track for this frame (bad detection, DeepSort will recover)
+                continue
+
+            # Apply padding and clamp to frame bounds
+            pad = self.detection.bbox_padding_px
+            x1 = max(0, x1 - pad)
+            y1 = max(0, y1 - pad)
+            x2 = min(w0, x2 + pad)
+            y2 = min(h0, y2 + pad)
+
             # Calculate centroid (bottom center)
             cx, cy = (x1 + x2) // 2, y2
 
             # Get or create track state
             state = self.track_states.get(tid, TrackState(track_id=tid))
             state.centroid = (cx, cy)
-            state.bbox = (x1, y1, x2, y2)
+
+            # Apply EMA smoothing to bbox
+            alpha = 0.5  # EMA alpha: 0 = fully smooth, 1 = fully reactive
+            if state.smoothed_bbox is None:
+                state.smoothed_bbox = (x1, y1, x2, y2)
+            else:
+                sx1, sy1, sx2, sy2 = state.smoothed_bbox
+                state.smoothed_bbox = (
+                    int(sx1 * (1 - alpha) + x1 * alpha),
+                    int(sy1 * (1 - alpha) + y1 * alpha),
+                    int(sx2 * (1 - alpha) + x2 * alpha),
+                    int(sy2 * (1 - alpha) + y2 * alpha),
+                )
+            state.bbox = state.smoothed_bbox  # Use smoothed bbox for drawing and face crop
+
             state.last_seen = current_time
 
             # Face processing cooldown - skip expensive FaceMesh processing on some frames

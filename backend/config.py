@@ -33,12 +33,16 @@ class DetectionConfig:
 
     # YOLO detection settings
     yolo_img_size: int = 640
-    yolo_min_conf: float = 0.25
+    yolo_min_conf: float = 0.40  # Raised from 0.25 to reduce partial/expanded boxes
     yolo_classes: List[int] = field(default_factory=lambda: [0])  # class 0 = person
 
     # Frame processing
     frame_skip: int = 3  # Process every Nth frame
     track_max_age: int = 50  # DeepSort max tracking age (increased for better persistence)
+
+    # BBox post-processing
+    bbox_padding_px: int = 10  # Pixels of padding added around the tight bbox
+    bbox_max_person_ratio: float = 0.9  # Max fraction of frame dimension a person bbox may occupy
 
     # Incident cooldown
     incident_cooldown_sec: float = 3.0  # Minimum seconds between ANY incidents for same track

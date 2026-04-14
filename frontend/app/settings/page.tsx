@@ -80,6 +80,24 @@ const sliders: SliderConfig[] = [
     step: 0.05,
     unit: '',
   },
+  {
+    key: 'track_max_age',
+    label: 'Track Max Age',
+    description: 'Frames to keep tracking lost persons (higher = more stable)',
+    min: 10,
+    max: 100,
+    step: 5,
+    unit: 'frames',
+  },
+  {
+    key: 'incident_cooldown',
+    label: 'Incident Cooldown',
+    description: 'Seconds between incidents for same person (prevents spam)',
+    min: 1.0,
+    max: 10.0,
+    step: 0.5,
+    unit: 's',
+  },
 ]
 
 export default function SettingsPage() {

@@ -47,6 +47,8 @@ export interface DetectionSettings {
   frame_skip: number
   confidence_threshold: number
   gaze_threshold: number
+  track_max_age: number
+  incident_cooldown: number
 }
 
 export interface CameraStatus {
